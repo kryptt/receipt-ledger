@@ -308,11 +308,10 @@ fn current_trace_id(span: &tracing::Span) -> Option<String> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use opentelemetry::trace::{Tracer as _, TracerProvider as _};
+    use opentelemetry::trace::Tracer as _;
     use tracing::Subscriber;
     use tracing::field::Empty;
     use tracing_subscriber::Layer;
-    use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::registry::LookupSpan;
 
     use super::*;
