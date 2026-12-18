@@ -25,6 +25,7 @@ use super::parse::{
 };
 use super::{Adapter, Outcome};
 use crate::schema::{Amount, Direction, Extracted, Money, Source};
+use crate::validate::Status;
 
 /// Sender substring that identifies a PayPal notification.
 const PAYPAL_SENDER: &str = "service@paypal.com";
@@ -55,6 +56,10 @@ const INSTALLMENT_MARKERS: &[&str] = &[
 /// is what the user's funding instrument was actually charged, so it — not the
 /// merchant's foreign-currency total — is the booked amount (policy P1).
 const USD_TXN_TOTAL_LABEL: &str = "total amount of this transaction";
+
+/// The phrase that opens a PayPal authorization receipt: "You authorized $13.50
+/// USD to Cloudflare Inc". Matched case-insensitively. See [`is_authorization`].
+const AUTHORIZATION_MARKER: &str = "you authorized";
 
 pub struct PaypalAdapter;
 
@@ -108,6 +113,8 @@ THE ONE TEST: does the email say "You paid $X to <MERCHANT>" (a purchase) or
   STILL a transaction even when it shows a "Down payment today" / "3 remaining
   payments" schedule — the schedule is just HOW it is funded; it was still paid
   to a merchant today. Book it (account_hint "Pay in 4").
+- "You authorized $X to <MERCHANT>" is ALSO a purchase -> "transaction", with
+  status "approved", even though it says the purchase shows "as pending".
 - "other": NO new money movement to book. Set every other field to "". Use
   "other" ONLY when there is NO "You paid $X to <merchant>" purchase line:
   * Pay-in-4 INSTALLMENT payments — "You made a $X payment for your Pay in 4
@@ -205,11 +212,27 @@ PayPal email:
     /// USD` line when present — that USD figure is what the funding instrument
     /// was actually charged on a cross-currency purchase. A non-transaction
     /// outcome is passed through untouched.
+    ///
+    /// P4: a PayPal **authorization** receipt ("You authorized $X USD to
+    /// <merchant>") is the only notice PayPal sends for that charge — it says it
+    /// sends another receipt only if the final amount is *greater*. The receipt
+    /// also says the purchase shows "as pending", so the model reports
+    /// `status: "pending"`, and the status gate then routes every authorization
+    /// to Review, where the charge is never booked. On an authorization, an
+    /// ambiguous ([`Status::Other`]) status is therefore promoted to `approved`.
+    /// A declined/refunded status is never touched.
     fn postprocess_with_body(&self, json: &Value, body: &str) -> Result<Outcome> {
         let outcome = self.postprocess(json)?;
-        let Outcome::Transaction(records) = outcome else {
+        let Outcome::Transaction(mut records) = outcome else {
             return Ok(outcome);
         };
+        if is_authorization(body) {
+            for r in &mut records {
+                if Status::classify(&r.status) == Status::Other {
+                    r.status = "approved".to_string();
+                }
+            }
+        }
         // No authoritative USD line → keep the merchant-currency total (the model
         // already extracted it); downstream FX converts it at booking time.
         let Some(usd) = usd_transaction_total(body) else {
@@ -298,6 +321,14 @@ fn parse_date(v: Option<&Value>) -> Result<NaiveDate> {
 #[must_use]
 fn is_installment_payment(lower_body: &str) -> bool {
     INSTALLMENT_MARKERS.iter().any(|m| lower_body.contains(m))
+}
+
+/// P4: whether a PayPal body is an authorization receipt ("You authorized $X
+/// USD to <merchant>"). Matches the raw HTML body too: PayPal keeps the phrase
+/// inside one `<span>`.
+#[must_use]
+fn is_authorization(body: &str) -> bool {
+    body.to_ascii_lowercase().contains(AUTHORIZATION_MARKER)
 }
 
 /// P1: the authoritative USD figure from a cross-currency receipt's
