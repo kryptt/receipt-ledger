@@ -152,7 +152,7 @@ async fn run_one(llm: &LlmClient<'_>, ex: &Example) -> Result<Produced> {
         // scores, and is never produced via this LLM path anyway (it is
         // deterministically extracted in the pipeline); project it like a
         // non-transaction for this purchase-extraction harness.
-        Outcome::Transfer(_) => return skip(),
+        Outcome::Transfer(_) | Outcome::Deposit(_) => return skip(),
         Outcome::NotATransaction { .. } => return skip(),
     };
     let Some(record) = records.into_iter().next() else {

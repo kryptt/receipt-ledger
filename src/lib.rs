@@ -66,7 +66,8 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-use crate::adapters::{DestHint, Outcome, SourceHint, TransferRecord};
+use crate::adapters::banco_popular::RECIBIDA_REVENUE_ACCOUNT;
+use crate::adapters::{DepositRecord, DestHint, Outcome, SourceHint, TransferRecord};
 use crate::config::{Config, ValidationPolicy};
 use crate::firefly::{FireflyClient, SubmitOutcome, TransferSubmit};
 use crate::fx::FxClient;
@@ -216,7 +217,8 @@ pub async fn run(http: Client) -> Result<Summary> {
         cfg.paying_account_by_last4.clone(),
         cfg.swift_debtor_by_last4.clone(),
         cfg.swift_dest_by_bic.clone(),
-    );
+    )
+    .with_bp_deposit_by_last4(cfg.bp_deposit_by_last4.clone());
 
     // Alias map for the consumo double-book probe (Phase 2), fetched once so the
     // probe canonicalizes merchants the same way the statement reconciler does
@@ -640,6 +642,10 @@ async fn process_message(
                 book_transfer(tr, firefly, fx, policy, dry_run).await?,
             ));
         }
+        // Money received into an own account → book as a deposit.
+        Outcome::Deposit(d) => {
+            return Ok((source, book_deposit(d, firefly, fx, policy, dry_run).await?));
+        }
         // The mail was classified as a non-transaction → clean skip.
         Outcome::NotATransaction { reason } => {
             return Ok((source, Disposition::Skipped(reason)));
@@ -879,6 +885,56 @@ async fn book_transfer(
     }
 }
 
+/// Book money received into an own account as a Firefly deposit: revenue
+/// account [`RECIBIDA_REVENUE_ACCOUNT`] → the own account mapped from the
+/// record's last-4 (`RECEIPT_BP_DEPOSIT_BY_LAST4`). Same gates as a transfer
+/// (USD ceiling, then the transfer gate); an unmapped last-4 or a currency that
+/// disagrees with the account is a Review, never a guess.
+async fn book_deposit(
+    d: DepositRecord,
+    firefly: &FireflyClient<'_>,
+    fx: &FxClient<'_>,
+    policy: &ValidationPolicy,
+    dry_run: bool,
+) -> Result<Disposition> {
+    let Some(dest) = firefly.deposit_account_for_last4(&d.dest_last4) else {
+        return Ok(Disposition::Review(format!(
+            "no Firefly account configured for deposit account last-4 {} (RECEIPT_BP_DEPOSIT_BY_LAST4)",
+            d.dest_last4
+        )));
+    };
+    if let Some(reason) = usd_ceiling_review(
+        fx,
+        policy,
+        d.money.currency.as_str(),
+        d.money.amount.value(),
+        d.date,
+    )
+    .await?
+    {
+        return Ok(Disposition::Review(reason));
+    }
+    let deposit = match validate_transfer(d.money, d.date, d.description, d.external_id) {
+        TransferVerdict::Booked(t) => t,
+        TransferVerdict::Review { reason } => return Ok(Disposition::Review(reason)),
+    };
+    if dry_run {
+        info!(
+            external_id = deposit.external_id(),
+            "DRY RUN: would book deposit"
+        );
+        return Ok(Disposition::Booked);
+    }
+    match firefly
+        .submit_deposit(&deposit, RECIBIDA_REVENUE_ACCOUNT, dest)
+        .await?
+    {
+        TransferSubmit::Submitted(SubmitOutcome::Created) => Ok(Disposition::Booked),
+        TransferSubmit::Submitted(SubmitOutcome::Duplicate) => Ok(Disposition::Duplicate),
+        TransferSubmit::CurrencyMismatch { reason } => Ok(Disposition::Review(reason)),
+    }
+}
+
 /// Apply the USD-equivalent ceiling (`RECEIPT_MAX_AMOUNT`) to one record's
 /// money. Returns `Ok(None)` when within the ceiling (or no ceiling set), or
 /// `Ok(Some(reason))` when it exceeds and should route to Review. FX-dependent,
@@ -959,7 +1015,8 @@ mod book_transfer_tests {
     use crate::fx::FxClient;
     use crate::schema::{Amount, Currency, Money};
 
-    use super::{Disposition, book_transfer};
+    use super::{Disposition, book_deposit, book_transfer};
+    use crate::adapters::DepositRecord;
 
     fn acct(id: &str) -> AccountId {
         AccountId::parse(id).unwrap()
@@ -1004,6 +1061,39 @@ mod book_transfer_tests {
             HashMap::from([("4189".to_string(), acct("127"))]), // SWIFT debtor map
             HashMap::from([("CHASUS33".to_string(), acct("1"))]),
         )
+    }
+
+    pub(super) fn deposit_record(last4: &str, ccy: &str) -> DepositRecord {
+        DepositRecord {
+            money: Money::new(
+                Amount::parse("1000.00").unwrap(),
+                Currency::parse(ccy).unwrap(),
+            ),
+            date: NaiveDate::from_ymd_opt(2026, 11, 28).unwrap(),
+            description: "Transferencia recibida (APP POPULAR)".to_string(),
+            external_id: format!("bpd-recibida:{last4}:2026-11-28:1000:APP-POPULAR"),
+            dest_last4: last4.to_string(),
+        }
+    }
+
+    /// The prod-shaped deposit map: Popular Corriente, Europeo, ExtraCredito.
+    fn client_with_deposits<'a>(http: &'a Client, fx: &'a FxClient<'a>) -> FireflyClient<'a> {
+        client(http, fx).with_bp_deposit_by_last4(HashMap::from([
+            ("4476".to_string(), acct("128")),
+            ("7104".to_string(), acct("782")),
+            ("0199".to_string(), acct("784")),
+        ]))
+    }
+
+    pub(super) fn run_deposit(record: DepositRecord, dry_run: bool) -> Disposition {
+        let http = Client::new();
+        let fx = FxClient::new(&http, "http://fx.invalid");
+        let c = client_with_deposits(&http, &fx);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(book_deposit(record, &c, &fx, &no_ceiling(), dry_run))
+            .expect("book_deposit should not error on these paths")
     }
 
     fn run(record: TransferRecord) -> Disposition {
@@ -1070,6 +1160,35 @@ mod book_transfer_tests {
             matches!(d, Disposition::Booked),
             "both legs resolve → Booked (dry-run)"
         );
+    }
+}
+
+#[cfg(test)]
+mod book_deposit_tests {
+    use super::Disposition;
+    use super::book_transfer_tests::{deposit_record, run_deposit};
+
+    /// Each configured receiving account resolves (dry-run → Booked, no I/O).
+    #[test]
+    fn every_mapped_popular_account_books_a_deposit() {
+        for (last4, ccy) in [("4476", "DOP"), ("7104", "EUR"), ("0199", "DOP")] {
+            let d = run_deposit(deposit_record(last4, ccy), true);
+            assert!(matches!(d, Disposition::Booked), "{last4}: {d:?}");
+        }
+    }
+
+    /// An unknown receiving account is a Review naming the last-4 + env var.
+    #[test]
+    fn unmapped_deposit_last4_routes_to_review() {
+        match run_deposit(deposit_record("9999", "DOP"), false) {
+            Disposition::Review(r) => {
+                assert!(
+                    r.contains("9999") && r.contains("RECEIPT_BP_DEPOSIT_BY_LAST4"),
+                    "{r}"
+                );
+            }
+            other => panic!("expected Review, got {other:?}"),
+        }
     }
 }
 

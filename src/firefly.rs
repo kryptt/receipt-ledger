@@ -129,6 +129,10 @@ pub struct FireflyClient<'a> {
     /// absent from this map (or an empty map) routes the wire to Review rather
     /// than auto-booking a wire to an unmapped/third-party account.
     swift_dest_by_bic: HashMap<String, AccountId>,
+    /// Receiving-account lookup for Banco Popular "transferencia recibida"
+    /// deposits, keyed by the account last-4 the notification states. An absent
+    /// last-4 (or empty map) routes the deposit to Review.
+    bp_deposit_by_last4: HashMap<String, AccountId>,
     /// Per-account-id target cache: numeric account id → its Firefly
     /// `currency_code` + `decimal_places`. Authoritative source of the
     /// conversion target so we book in the account's real currency at its real
@@ -178,6 +182,26 @@ impl Serialize for Destination<'_> {
     }
 }
 
+/// A split's source: an existing account id (withdrawals, transfers) or a
+/// revenue-account name Firefly creates/looks up (deposits). Serializes to
+/// exactly one of `source_id` / `source_name`, like [`Destination`].
+enum Origin<'a> {
+    Id(&'a str),
+    Name(&'a str),
+}
+
+impl Serialize for Origin<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(1))?;
+        match self {
+            Origin::Id(id) => m.serialize_entry("source_id", id)?,
+            Origin::Name(n) => m.serialize_entry("source_name", n)?,
+        }
+        m.end()
+    }
+}
+
 #[derive(Serialize)]
 struct Split<'a> {
     #[serde(rename = "type")]
@@ -188,8 +212,10 @@ struct Split<'a> {
     description: &'a str,
     external_id: &'a str,
     tags: Vec<&'a str>,
-    /// Source account by numeric id.
-    source_id: &'a str,
+    /// Source — account id, or revenue name (deposit). Flattened to a single
+    /// `source_id`/`source_name` key.
+    #[serde(flatten)]
+    source: Origin<'a>,
     /// Destination — name (withdrawal) or account id (transfer). Flattened to a
     /// single `destination_name`/`destination_id` key.
     #[serde(flatten)]
@@ -240,8 +266,54 @@ impl<'a> FireflyClient<'a> {
             paying_account_by_last4,
             swift_debtor_by_last4,
             swift_dest_by_bic,
+            bp_deposit_by_last4: HashMap::new(),
             account_target: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Set the deposit-account map ([`deposit_account_for_last4`](Self::deposit_account_for_last4)).
+    /// A setter rather than another `new` argument; unset means empty (every
+    /// deposit → Review).
+    #[must_use]
+    pub fn with_bp_deposit_by_last4(mut self, map: HashMap<String, AccountId>) -> Self {
+        self.bp_deposit_by_last4 = map;
+        self
+    }
+
+    /// Resolve the receiving own account of a Banco Popular deposit from its
+    /// last-4. `None` → the pipeline routes the deposit to Review.
+    #[must_use]
+    pub fn deposit_account_for_last4(&self, last4: &str) -> Option<&AccountId> {
+        self.bp_deposit_by_last4.get(last4)
+    }
+
+    /// Submit a deposit: revenue account `revenue` (by name; Firefly creates it
+    /// on first use) → own asset account `dest`. Reuses the transfer gate token
+    /// ([`ValidatedTransfer`]: positive amount, known currency, non-empty
+    /// description + dedup key), so the gate cannot be skipped. No FX: a
+    /// currency that disagrees with `dest`'s own currency returns
+    /// [`TransferSubmit::CurrencyMismatch`] (→ Review), never a guessed amount.
+    pub async fn submit_deposit(
+        &self,
+        deposit: &ValidatedTransfer,
+        revenue: &str,
+        dest: &AccountId,
+    ) -> Result<TransferSubmit> {
+        let target = self.account_target(dest.as_str()).await?;
+        let ccy = deposit.money().currency.as_str();
+        if !ccy.eq_ignore_ascii_case(&target.currency) {
+            return Ok(TransferSubmit::CurrencyMismatch {
+                reason: format!(
+                    "deposit currency {ccy} does not match destination account currency {}",
+                    target.currency
+                ),
+            });
+        }
+        let group = build_deposit_group(deposit, revenue, dest.as_str());
+        let outcome = self
+            .post_group(&group, deposit.external_id(), "deposit")
+            .await?;
+        Ok(TransferSubmit::Submitted(outcome))
     }
 
     /// Submit one validated, deduped record as a withdrawal.
@@ -1258,7 +1330,7 @@ fn build_group<'b>(
         description: &record.merchant,
         external_id,
         tags: vec![IMPORT_TAG],
-        source_id: account,
+        source: Origin::Id(account),
         // The merchant becomes the expense (destination) account.
         destination: Destination::Name(&record.merchant),
         foreign_amount,
@@ -1320,11 +1392,33 @@ fn build_transfer_group<'b>(
         description: transfer.description(),
         external_id: transfer.external_id(),
         tags: vec![IMPORT_TAG],
-        source_id: source,
+        source: Origin::Id(source),
         destination: Destination::Id(dest),
         foreign_amount,
         foreign_currency_code,
         // Transfers (statement payments / wires) are not categorized.
+        category_name: None,
+    })
+}
+
+/// Build a `deposit` group: revenue account (by name) → own asset `dest`.
+fn build_deposit_group<'b>(
+    deposit: &'b ValidatedTransfer,
+    revenue: &'b str,
+    dest: &'b str,
+) -> TransactionGroup<'b> {
+    TransactionGroup::single(Split {
+        kind: "deposit",
+        date: deposit.date().to_string(),
+        amount: deposit.money().amount.value().normalize().to_string(),
+        currency_code: deposit.money().currency.as_str(),
+        description: deposit.description(),
+        external_id: deposit.external_id(),
+        tags: vec![IMPORT_TAG],
+        source: Origin::Name(revenue),
+        destination: Destination::Id(dest),
+        foreign_amount: None,
+        foreign_currency_code: None,
         category_name: None,
     })
 }
@@ -1632,7 +1726,7 @@ mod tests {
             description: "stub",
             external_id,
             tags: vec![],
-            source_id: "103",
+            source: Origin::Id("103"),
             destination: Destination::Name("Merchant"),
             foreign_amount: None,
             foreign_currency_code: None,
@@ -1682,6 +1776,77 @@ mod tests {
             "expected only a search, got: {}",
             seen[0].lines().next().unwrap_or_default()
         );
+    }
+
+    fn deposit(currency: &str) -> crate::validate::ValidatedTransfer {
+        match crate::validate::validate_transfer(
+            Money::new(
+                Amount::parse("240000.22").unwrap(),
+                Currency::parse(currency).unwrap(),
+            ),
+            NaiveDate::from_ymd_opt(2026, 11, 28).unwrap(),
+            "Transferencia recibida (APP POPULAR)".to_string(),
+            format!("bpd-recibida:4476:2026-11-28:240000.22:APP-POPULAR:{currency}"),
+        ) {
+            crate::validate::TransferVerdict::Booked(t) => t,
+            crate::validate::TransferVerdict::Review { reason } => panic!("{reason}"),
+        }
+    }
+
+    fn account_json(currency: &str) -> String {
+        format!(
+            r#"{{"data":{{"attributes":{{"currency_code":"{currency}","currency_decimal_places":2}}}}}}"#
+        )
+    }
+
+    /// A deposit posts `type: deposit` from the revenue account BY NAME into
+    /// the own account BY ID — the shape the 2026 prod rows were hand-fixed to.
+    #[tokio::test]
+    async fn deposit_posts_revenue_name_into_own_account() {
+        let (base, handle) = stub_server(vec![
+            (200, account_json("DOP")),
+            (200, r#"{"data":[]}"#.to_string()),
+            (200, "{}".to_string()),
+        ]);
+        let http = Client::new();
+        let fx = FxClient::new(&http, "http://fx.invalid");
+        let c = stub_client(&http, &fx, &base);
+        let out = c
+            .submit_deposit(&deposit("DOP"), "Transferencia recibida", &acct("128"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            out,
+            TransferSubmit::Submitted(SubmitOutcome::Created)
+        ));
+        let seen = handle.join().unwrap();
+        let post = seen.last().unwrap();
+        assert!(post.starts_with("POST /api/v1/transactions"), "{post}");
+        let body: serde_json::Value =
+            serde_json::from_str(post.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let split = &body["transactions"][0];
+        assert_eq!(split["type"], "deposit");
+        assert_eq!(split["source_name"], "Transferencia recibida");
+        assert!(split.get("source_id").is_none());
+        assert_eq!(split["destination_id"], "128");
+        assert_eq!(split["amount"], "240000.22");
+        assert_eq!(split["currency_code"], "DOP");
+    }
+
+    /// A notification currency that disagrees with the mapped account (e.g. a
+    /// DOP amount into the EUR 'Popular Europeo') is a Review; nothing posted.
+    #[tokio::test]
+    async fn deposit_currency_mismatch_posts_nothing() {
+        let (base, handle) = stub_server(vec![(200, account_json("EUR"))]);
+        let http = Client::new();
+        let fx = FxClient::new(&http, "http://fx.invalid");
+        let c = stub_client(&http, &fx, &base);
+        let out = c
+            .submit_deposit(&deposit("DOP"), "Transferencia recibida", &acct("782"))
+            .await
+            .unwrap();
+        assert!(matches!(out, TransferSubmit::CurrencyMismatch { .. }));
+        assert_eq!(handle.join().unwrap().len(), 1, "only the account GET");
     }
 
     /// Firefly's `external_id:` modifier is a SUBSTRING match, so a search can

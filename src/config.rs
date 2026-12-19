@@ -163,6 +163,12 @@ pub struct Config {
     /// auto-booking a wire to a third-party — account. Parsed from
     /// `RECEIPT_SWIFT_DEST_BY_BIC` (`BIC:accountid` pairs); keys are uppercased.
     pub swift_dest_by_bic: HashMap<String, AccountId>,
+    /// Receiving-account lookup for Banco Popular "transferencia recibida"
+    /// deposits, keyed by the account last-4 the notification states (e.g.
+    /// `"4476" → Popular Corriente`). An absent last-4 (or empty map) routes the
+    /// deposit to Review. Parsed from `RECEIPT_BP_DEPOSIT_BY_LAST4`
+    /// (`last4:accountid` pairs).
+    pub bp_deposit_by_last4: HashMap<String, AccountId>,
     /// Banco Popular VISA USD account (liability, USD), by numeric id. `None`
     /// when unconfigured; a non-DOP Banco Popular record then routes to Review.
     pub banco_popular_usd_account: Option<AccountId>,
@@ -268,6 +274,9 @@ impl Config {
             // Optional — absent/empty means SWIFT wires route to Review (no
             // destination account can be resolved from the creditor BIC).
             swift_dest_by_bic: account_map_by_bic("RECEIPT_SWIFT_DEST_BY_BIC")?,
+            // Optional — absent/empty means "transferencia recibida" deposits
+            // route to Review (no receiving account for the stated last-4).
+            bp_deposit_by_last4: account_map_by_last4("RECEIPT_BP_DEPOSIT_BY_LAST4")?,
             // Optional — absent means non-DOP Banco Popular mail routes to Review.
             banco_popular_usd_account: account_optional("RECEIPT_BANCO_POPULAR_USD_ACCOUNT")?,
             // Optional — absent means DOP Banco Popular mail routes to Review.
@@ -623,6 +632,17 @@ mod tests {
     #[test]
     fn swift_dest_by_bic_rejects_malformed() {
         assert_rejects_malformed(parse_account_map_by_bic, "CHASUS33");
+    }
+
+    #[test]
+    fn bp_deposit_by_last4_parses_each_popular_account() {
+        // Prod shape: Popular Corriente (DOP), Popular Europeo (EUR), Popular
+        // ExtraCredito (DOP credit line). Leading zeros in a last-4 are kept.
+        let map = parse_account_map_by_last4("4476:128,7104:782,0199:784").unwrap();
+        assert_eq!(map["4476"].as_str(), "128");
+        assert_eq!(map["7104"].as_str(), "782");
+        assert_eq!(map["0199"].as_str(), "784");
+        assert!(!map.contains_key("199"));
     }
 
     #[test]

@@ -90,6 +90,28 @@ pub enum DestHint {
     CreditorBic(String),
 }
 
+/// Money received into one of the user's own bank accounts from an outside
+/// party, booked as a Firefly **deposit** (revenue account → own asset account),
+/// e.g. a Banco Popular "transferencia recibida" notification.
+///
+/// Like [`TransferRecord`], the destination *account id* is absent: the pipeline
+/// resolves it from [`dest_last4`](DepositRecord::dest_last4) against config
+/// (`RECEIPT_BP_DEPOSIT_BY_LAST4`); an unmapped last-4 routes to Review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepositRecord {
+    /// The amount received + its currency.
+    pub money: Money,
+    /// The transaction date.
+    pub date: NaiveDate,
+    /// Human-readable description for the Firefly split.
+    pub description: String,
+    /// Dedup key (Firefly `external_id`), stable across duplicate copies of the
+    /// same notification.
+    pub external_id: String,
+    /// Last-4 of the receiving own account, as stated in the notification.
+    pub dest_last4: String,
+}
+
 /// What an adapter made of an email.
 ///
 /// A *clean skip* (non-receipt mail — PayPal "your order is on its way",
@@ -103,6 +125,8 @@ pub enum Outcome {
     Transaction(Vec<Extracted>),
     /// A payment to book as a transfer (funding account → credit liability).
     Transfer(TransferRecord),
+    /// Money received from outside into an own account (→ a Firefly deposit).
+    Deposit(DepositRecord),
     /// This mail is not a transaction notification at all — skip it cleanly.
     NotATransaction { reason: String },
 }
@@ -223,6 +247,7 @@ pub mod test_support {
         match outcome {
             Outcome::Transaction(v) => v,
             Outcome::Transfer(_) => panic!("expected transaction, got transfer"),
+            Outcome::Deposit(_) => panic!("expected transaction, got deposit"),
             Outcome::NotATransaction { reason } => {
                 panic!("expected transaction, got skip: {reason}")
             }
@@ -243,6 +268,7 @@ pub mod test_support {
         match outcome {
             Outcome::Transfer(t) => t,
             Outcome::Transaction(_) => panic!("expected transfer, got transaction"),
+            Outcome::Deposit(_) => panic!("expected transfer, got deposit"),
             Outcome::NotATransaction { reason } => {
                 panic!("expected transfer, got skip: {reason}")
             }
@@ -266,6 +292,7 @@ pub mod test_support {
                 panic!("expected not-a-transaction, got {} transaction(s)", v.len())
             }
             Outcome::Transfer(_) => panic!("expected not-a-transaction, got transfer"),
+            Outcome::Deposit(_) => panic!("expected not-a-transaction, got deposit"),
         }
     }
 
