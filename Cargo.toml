@@ -27,12 +27,13 @@ sha2 = "0.10"
 
 # reqwest 0.13 is pinned by jmap-client; reuse the same major here so the
 # dependency tree carries a single reqwest. rustls-no-provider keeps us off
-# reqwest's default rustls feature gymnastics; we install the ring crypto
-# provider ourselves in main(). aws-lc-rs is still pulled transitively by
-# jmap-client's `reqwest/rustls` feature, hence the cmake/clang build deps
+# reqwest's default rustls feature gymnastics; we install the aws-lc-rs crypto
+# provider ourselves in main() (rustls 0.23.48 deprecated the ring provider: no
+# post-quantum key exchange). aws-lc-rs is pulled transitively by
+# jmap-client's `reqwest/rustls` feature anyway, hence the cmake/clang build deps
 # in the Dockerfile builder stage.
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "charset", "rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 # stalwartlabs JMAP + MIME parsing. Drop default features to avoid the
 # websockets/tokio-tungstenite stack we never use; `async` + `ring` give us
@@ -57,7 +58,7 @@ strsim = "0.11"
 # no tonic/hyper-grpc stack. The default `BatchSpanProcessor` runs on a dedicated
 # thread with no tokio reactor, so it is paired with the BLOCKING reqwest client
 # (`reqwest-blocking-client`); the async `reqwest-client` panics "no reactor" on
-# that thread. The blocking client reuses the same reqwest/rustls(+ring) crates
+# that thread. The blocking client reuses the same reqwest/rustls(+aws-lc-rs) crates
 # already in the tree, so the only genuinely new crates are pure-Rust
 # (opentelemetry*, prost, const-hex). The musl/Dockerfile builder is unaffected
 # (no new C toolchain). Versions are a mutually-compatible set:

@@ -56,12 +56,14 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use tracing::{Instrument, error, info, warn};
 
-/// Install the ring crypto provider for rustls. The `rustls-no-provider`
+/// Install the aws-lc-rs crypto provider for rustls. The `rustls-no-provider`
 /// feature keeps the default off, so a provider must be installed
-/// process-wide before any TLS.
+/// process-wide before any TLS. aws-lc-rs, not ring: rustls deprecated its ring
+/// provider (no post-quantum key exchange), and aws-lc-rs is already in the
+/// tree through jmap-client.
 pub fn install_crypto_provider() {
     // An `Err` means a provider is already installed, which is fine.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 use crate::adapters::{DestHint, Outcome, SourceHint, TransferRecord};
