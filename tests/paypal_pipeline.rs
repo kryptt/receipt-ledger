@@ -176,3 +176,63 @@ fn promo_mastercard_funds_balance_not_credit() {
     );
     assert_money(&promo_record, "12.10", "USD");
 }
+
+// === P4: authorization receipts ("You authorized $X to <merchant>") ==========
+
+/// Real (redacted) HTML-only PayPal authorization, auto-forwarded by Gmail, as
+/// JMAP hands it to the pipeline (the `text/html` part is the text body).
+const AUTHORIZATION: &str = include_str!("fixtures/paypal_authorization_cloudflare.html");
+
+/// The JSON the production model returned for [`AUTHORIZATION`] (3/3 runs): it
+/// reads "You'll see this purchase as pending" and reports `status: "pending"`.
+fn authorization_model_json(status: &str) -> serde_json::Value {
+    json!({
+        "kind": "transaction",
+        "external_id": "9CF00000AB0000000",
+        "amount": "13.50",
+        "currency": "USD",
+        "direction": "out",
+        "date": "2026-12-12",
+        "merchant": "Cloudflare Inc",
+        "account_hint": "PayPal Credit",
+        "status": status,
+        "raw_ref": "9CF00000AB0000000"
+    })
+}
+
+/// P4 regression: a PayPal authorization is the only notice for that charge, so
+/// a model `pending` must not send it to Review (it was never booked).
+#[test]
+fn authorization_with_pending_status_books() {
+    let unwrapped =
+        receipt_ledger::unwrap::unwrap_message(Some("service@paypal.com"), AUTHORIZATION)
+            .expect("auto-forward uses the envelope sender");
+    let adapter = adapters::select(&unwrapped.original_sender).expect("paypal adapter");
+    assert_eq!(adapter.name(), "paypal");
+    assert!(adapter.is_transaction(&unwrapped.body));
+
+    let record = postprocess_with_body_one(
+        adapter,
+        &authorization_model_json("pending"),
+        &unwrapped.body,
+    );
+    assert_money(&record, "13.50", "USD");
+    assert!(receipt_ledger::firefly::paypal_is_credit_funded(&record));
+    let booked = assert_booked(validate(record));
+    assert_eq!(
+        receipt_ledger::dedup::external_id(booked.as_extracted()),
+        "9CF00000AB0000000"
+    );
+}
+
+/// P4 never overrides a hard negative: a declined authorization still reviews.
+#[test]
+fn declined_authorization_still_reviews() {
+    let adapter = adapters::select("service@paypal.com").unwrap();
+    let record = postprocess_with_body_one(
+        adapter,
+        &authorization_model_json("declined"),
+        AUTHORIZATION,
+    );
+    assert_review(validate(record));
+}

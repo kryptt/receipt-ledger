@@ -122,10 +122,10 @@ fn capture<F: FnOnce()>(body: F) -> HashMap<String, HashMap<String, String>> {
         captured: Arc::clone(&captured),
     });
     with_default(subscriber, body);
-    Arc::try_unwrap(captured)
-        .expect("layer outlived capture scope")
-        .into_inner()
-        .expect("capture mutex poisoned")
+    // Take the map rather than `Arc::try_unwrap`: a callsite-interest rebuild on
+    // another test thread can briefly hold a strong ref to this subscriber after
+    // `with_default` returns, which made `try_unwrap` fail intermittently.
+    std::mem::take(&mut *captured.lock().expect("capture mutex poisoned"))
 }
 
 /// Extract the field-name set captured for `message`, or panic if the event was

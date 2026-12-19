@@ -9,7 +9,7 @@ ARG TARGETPLATFORM
 
 # musl-dev for the Rust toolchain; cmake/clang/perl/make/g++/linux-headers are
 # required to build aws-lc-sys, which is pulled transitively by jmap-client's
-# `reqwest/rustls` feature even though our own TLS path uses ring. (reqwest
+# `reqwest/rustls` feature; our own TLS path uses it too. (reqwest
 # 0.13's `rustls` feature unconditionally enables the aws-lc-rs backend; feature
 # unification means we cannot opt out of it while depending on jmap-client.)
 RUN apk add --no-cache musl-dev cmake make perl clang g++ linux-headers ca-certificates
