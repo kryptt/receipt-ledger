@@ -147,6 +147,22 @@ docker run --rm \
   ghcr.io/kryptt/receipt-ledger:0.13.0
 ```
 
+Banco Popular routing is optional and added the same way. Every value is a
+numeric Firefly account id; the maps are `key:accountid` pairs:
+
+```bash
+  -e RECEIPT_BANCO_POPULAR_DOP_ACCOUNT=107 \
+  -e RECEIPT_BANCO_POPULAR_USD_ACCOUNT=106 \
+  -e RECEIPT_BP_PAYING_DOP_ACCOUNT=128 \
+  -e RECEIPT_BP_PAYING_USD_ACCOUNT=127 \
+  -e RECEIPT_SWIFT_DEBTOR_BY_LAST4=4189:127 \
+  -e RECEIPT_SWIFT_DEST_BY_BIC=CHASUS33:1,ABNANL2A:8 \
+  -e RECEIPT_BP_DEPOSIT_BY_LAST4=4476:128,7104:782,0199:784 \
+```
+
+In a `CronJob`, the same pairs go in the container's `env:` list, e.g.
+`- {name: RECEIPT_BP_DEPOSIT_BY_LAST4, value: "4476:128,7104:782,0199:784"}`.
+
 For hands-free operation, wrap that in a Kubernetes `CronJob` (hourly) or a
 systemd timer. The job exits `0` on success (including "nothing new"); a non-zero
 exit means a real failure you'd want alerted (see [Exit codes](#exit-codes)).
